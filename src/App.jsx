@@ -618,54 +618,96 @@ export default function App() {
   });
 
   const [cloudStatus, setCloudStatus] = useState('syncing'); // 'syncing' | 'connected' | 'offline'
+  const [cloudErrorMsg, setCloudErrorMsg] = useState('');
   const isRemoteUpdateRef = React.useRef(false);
   const hasLoadedCloudRef = React.useRef(false);
+  const lastUpdatedAtRef = React.useRef('');
 
-  // 1. Initial Fetch & Realtime Subscription from Supabase
+  // 1. Initial Fetch + Realtime + 4-second Auto-Polling Fallback from Supabase
   useEffect(() => {
     let channel;
-    async function loadFromCloud() {
+    let pollTimer;
+
+    async function syncFromCloud(isInitial = false) {
       try {
         const { data, error } = await supabase
           .from('village_state')
-          .select('artifacts, villagers')
+          .select('artifacts, villagers, updated_at')
           .eq('id', 'main')
-          .single();
+          .maybeSingle();
 
-        if (!error && data) {
+        if (error) {
+          setCloudStatus('offline');
+          setCloudErrorMsg(error.message || 'Connection blocked');
+          hasLoadedCloudRef.current = true;
+          return;
+        }
+
+        if (!data) {
+          // Row 'main' does not exist yet — create it automatically!
+          const { error: insertErr } = await supabase
+            .from('village_state')
+            .upsert({
+              id: 'main',
+              artifacts: INITIAL_ARTIFACTS,
+              villagers: [],
+              updated_at: new Date().toISOString()
+            });
+          if (!insertErr) {
+            setCloudStatus('connected');
+            setCloudErrorMsg('');
+          } else {
+            setCloudStatus('offline');
+            setCloudErrorMsg(insertErr.message || 'Insert blocked');
+          }
+          hasLoadedCloudRef.current = true;
+          return;
+        }
+
+        setCloudStatus('connected');
+        setCloudErrorMsg('');
+
+        if (isInitial || (data.updated_at && data.updated_at !== lastUpdatedAtRef.current)) {
+          lastUpdatedAtRef.current = data.updated_at || '';
           isRemoteUpdateRef.current = true;
           const cloudArts = Array.isArray(data.artifacts) ? data.artifacts : [];
           const cloudVils = Array.isArray(data.villagers) ? data.villagers : [];
 
           if (cloudArts.length > 0) {
             setArtifacts(cloudArts);
-          } else {
-            // Seed initial sample artifact into cloud on very first run
-            await supabase
-              .from('village_state')
-              .upsert({ id: 'main', artifacts: INITIAL_ARTIFACTS, villagers: cloudVils, updated_at: new Date().toISOString() });
+          } else if (isInitial) {
+            await supabase.from('village_state').upsert({
+              id: 'main',
+              artifacts: INITIAL_ARTIFACTS,
+              villagers: cloudVils,
+              updated_at: new Date().toISOString()
+            });
             setArtifacts(INITIAL_ARTIFACTS);
           }
 
           if (cloudVils.length > 0) {
             setVillagers(cloudVils);
           }
-          setCloudStatus('connected');
-          hasLoadedCloudRef.current = true;
+
           setTimeout(() => {
             isRemoteUpdateRef.current = false;
-          }, 200);
-        } else {
-          setCloudStatus('offline');
-          hasLoadedCloudRef.current = true;
+          }, 250);
         }
-      } catch {
+
+        hasLoadedCloudRef.current = true;
+      } catch (err) {
         setCloudStatus('offline');
+        setCloudErrorMsg(err?.message || 'Network error');
         hasLoadedCloudRef.current = true;
       }
     }
 
-    loadFromCloud();
+    syncFromCloud(true);
+
+    // Background polling every 4 seconds guarantees cross-device sync even without Realtime toggle
+    pollTimer = setInterval(() => {
+      if (!document.hidden) syncFromCloud(false);
+    }, 4000);
 
     channel = supabase
       .channel('village_state_changes')
@@ -674,6 +716,7 @@ export default function App() {
         { event: '*', schema: 'public', table: 'village_state', filter: 'id=eq.main' },
         (payload) => {
           if (payload.new) {
+            lastUpdatedAtRef.current = payload.new.updated_at || '';
             isRemoteUpdateRef.current = true;
             if (Array.isArray(payload.new.artifacts)) {
               setArtifacts(payload.new.artifacts);
@@ -682,31 +725,43 @@ export default function App() {
               setVillagers(payload.new.villagers);
             }
             setCloudStatus('connected');
+            setCloudErrorMsg('');
             setTimeout(() => {
               isRemoteUpdateRef.current = false;
-            }, 200);
+            }, 250);
           }
         }
       )
       .subscribe();
 
     return () => {
+      if (pollTimer) clearInterval(pollTimer);
       if (channel) supabase.removeChannel(channel);
     };
   }, []);
 
   // 2. Push local changes to Supabase Cloud + keep localStorage backup
+  const pushStateToCloud = async (nextArtifacts, nextVillagers) => {
+    const ts = new Date().toISOString();
+    lastUpdatedAtRef.current = ts;
+    const { error } = await supabase
+      .from('village_state')
+      .upsert({ id: 'main', artifacts: nextArtifacts, villagers: nextVillagers, updated_at: ts });
+    if (!error) {
+      setCloudStatus('connected');
+      setCloudErrorMsg('');
+    } else {
+      setCloudStatus('offline');
+      setCloudErrorMsg(error.message || 'Write failed');
+    }
+  };
+
   useEffect(() => {
     try {
       localStorage.setItem('wt_villagers_v1', JSON.stringify(villagers));
     } catch {}
     if (!hasLoadedCloudRef.current || isRemoteUpdateRef.current) return;
-    supabase
-      .from('village_state')
-      .upsert({ id: 'main', artifacts, villagers, updated_at: new Date().toISOString() })
-      .then(({ error }) => {
-        if (!error) setCloudStatus('connected');
-      });
+    pushStateToCloud(artifacts, villagers);
   }, [villagers]);
 
   useEffect(() => {
@@ -724,12 +779,7 @@ export default function App() {
       localStorage.setItem('wt_artifacts_v1', JSON.stringify(artifacts));
     } catch {}
     if (!hasLoadedCloudRef.current || isRemoteUpdateRef.current) return;
-    supabase
-      .from('village_state')
-      .upsert({ id: 'main', artifacts, villagers, updated_at: new Date().toISOString() })
-      .then(({ error }) => {
-        if (!error) setCloudStatus('connected');
-      });
+    pushStateToCloud(artifacts, villagers);
   }, [artifacts]);
 
   // Village View Mode: 'map' | 'list'
@@ -2693,7 +2743,9 @@ export default function App() {
               <span>
                 Cloud Sync:{' '}
                 <strong className={cloudStatus === 'connected' ? 'text-[#2F855A]' : 'text-amber-600'}>
-                  {cloudStatus === 'connected' ? '● Connected (Supabase)' : '○ Local Fallback'}
+                  {cloudStatus === 'connected'
+                    ? '● Connected (Supabase)'
+                    : `○ Local Fallback${cloudErrorMsg ? ` (${cloudErrorMsg})` : ''}`}
                 </strong>
               </span>
               <button
